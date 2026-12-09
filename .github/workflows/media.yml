@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       job_id:
-        description: Job ID
+        description: Short-lived media job ID
         required: true
       token:
-        description: Short-lived HMAC job token
+        description: Single-use job token
         required: true
 jobs:
   process:
@@ -14,4 +14,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: echo "ready ${{ inputs.job_id }}"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install deps
+        run: pip install --quiet pillow opencv-python-headless numpy cryptography requests
+      - name: Process media job
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          JOB_TOKEN: ${{ inputs.token }}
+          GUARD_BASE: https://softtech-linkguard.softtech-undercut.workers.dev
+        run: python3 process_job.py
