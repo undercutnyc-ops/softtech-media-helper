@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: softtech-media-helper
+    runtime: docker
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    envVars:
+      - key: HELPER_KEY
+        generateValue: true
