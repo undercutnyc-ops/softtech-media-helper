@@ -18,8 +18,10 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
-      - name: Install deps
-        run: pip install --quiet pillow opencv-python-headless numpy cryptography requests
+      - name: Install ffmpeg & deps
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg)
+          pip install --quiet -r requirements.txt
       - name: Process media job
         env:
           JOB_ID: ${{ inputs.job_id }}
