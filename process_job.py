@@ -54,61 +54,109 @@ def trim_sticker_rgba(raw_bytes: bytes) -> Image.Image:
     return im
 
 
+def _edge_mag(ch: np.ndarray) -> np.ndarray:
+    gx = cv2.Sobel(ch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(ch, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.magnitude(gx, gy)
+
+
 def detect_sticker_on_bgr(frame_bgr: np.ndarray, sticker_rgba: Image.Image):
     fh, fw = frame_bgr.shape[:2]
     if fh < 32 or fw < 32:
         return False, 0.0
-    max_side = max(fh, fw)
-    if max_side > 720:
-        sf = 720.0 / max_side
-        frame_bgr = cv2.resize(frame_bgr, (max(1, int(fw * sf)), max(1, int(fh * sf))), interpolation=cv2.INTER_AREA)
-        fh, fw = frame_bgr.shape[:2]
-    frame_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    bbox = sticker_rgba.getbbox()
+    if bbox:
+        sticker_rgba = sticker_rgba.crop(bbox)
     sw0, sh0 = sticker_rgba.size
     if sw0 < 8 or sh0 < 8:
         return False, 0.0
-    aspect = sh0 / float(sw0)
 
-    best_score, best_color = 0.0, 0.0
-    for frac in [0.07, 0.09, 0.11, 0.13, 0.15, 0.17, 0.19, 0.21, 0.24, 0.28, 0.33, 0.39]:
-        tw = int(round(fw * frac))
-        th = int(round(tw * aspect))
-        if tw < 18 or th < 18 or tw >= fw - 2 or th >= fh - 2:
-            continue
-        stk_np = np.array(sticker_rgba.resize((tw, th), Image.LANCZOS))
-        alpha = stk_np[:, :, 3]
-        mask = (alpha > 30).astype(np.uint8) * 255
-        opaque_ratio = float(np.count_nonzero(mask)) / float(tw * th)
-        if opaque_ratio < 0.08:
-            continue
-        stk_bgr = cv2.cvtColor(stk_np[:, :, :3], cv2.COLOR_RGB2BGR)
-        stk_gray = cv2.cvtColor(stk_bgr, cv2.COLOR_BGR2GRAY)
-        try:
-            if opaque_ratio < 0.92:
-                res = cv2.matchTemplate(frame_gray, stk_gray, cv2.TM_CCOEFF_NORMED, mask=mask)
-            else:
-                res = cv2.matchTemplate(frame_gray, stk_gray, cv2.TM_CCOEFF_NORMED)
-        except Exception:
-            res = cv2.matchTemplate(frame_gray, stk_gray, cv2.TM_CCOEFF_NORMED)
-        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val > best_score:
-            x, y = max_loc
-            patch = frame_bgr[y:y + th, x:x + tw]
-            if patch.shape[:2] == (th, tw):
-                mb = alpha > 30
-                pv = patch[mb].astype(np.float32).reshape(-1)
-                sv = stk_bgr[mb].astype(np.float32).reshape(-1)
-                corr = 0.0
-                if pv.size > 24 and float(np.std(pv)) > 2.0 and float(np.std(sv)) > 2.0:
-                    c = float(np.corrcoef(pv, sv)[0, 1])
-                    corr = 0.0 if np.isnan(c) else c
-                if corr >= 0.52:
-                    best_score, best_color = float(max_val), corr
-                    if best_score >= 0.84 and best_color >= 0.72:
-                        break
-    return (best_score >= 0.62 and best_color >= 0.55), round(best_score, 3)
+    max_side = max(fh, fw)
+    if max_side > 800:
+        sf = 800.0 / max_side
+        frame_bgr = cv2.resize(frame_bgr, (max(1, int(fw * sf)), max(1, int(fh * sf))), interpolation=cv2.INTER_AREA)
+        fh, fw = frame_bgr.shape[:2]
 
+    # Chromatic-aware edge map: detects opaque AND semi-transparent (e.g. 50% opacity) stickers on any background!
+    f_edge = np.maximum.reduce([_edge_mag(frame_bgr[:, :, c]) for c in range(3)])
+    f_edge = np.log1p(f_edge).astype(np.float32)
+
+    s_full = np.array(sticker_rgba)
+    s_a = s_full[:, :, 3]
+    a_max = max(1, int(s_a.max()))
+    s_mb = s_a > max(16, int(a_max * 0.25))
+    stk_rgb_mean = s_full[:, :, :3][s_mb].mean(axis=0) if np.count_nonzero(s_mb) > 10 else np.array([128.0, 128.0, 128.0])
+    stk_tint = stk_rgb_mean - stk_rgb_mean.mean()
+    tint_norm = float(np.linalg.norm(stk_tint))
+
+    def _scan(stk_im: Image.Image, fracs):
+        sw, sh = stk_im.size
+        asp = sh / float(max(1, sw))
+        b_score, b_tcos = 0.0, 0.0
+        for frac in fracs:
+            tw = int(round(fw * frac))
+            th = int(round(tw * asp))
+            if tw < 22 or th < 12 or tw >= fw - 4 or th >= fh - 4:
+                continue
+            pad = 2
+            canv = Image.new("RGBA", (tw + 2 * pad, th + 2 * pad), (0, 0, 0, 0))
+            canv.paste(stk_im.resize((tw, th), Image.LANCZOS), (pad, pad))
+            sn = np.array(canv)
+            sa = sn[:, :, 3]
+            sa_max = max(1.0, float(sa.max()))
+            t_edge_a = _edge_mag(sa)
+            s_gray = cv2.cvtColor(sn[:, :, :3], cv2.COLOR_RGB2GRAY)
+            t_edge_g = _edge_mag(s_gray) * (sa.astype(np.float32) / sa_max)
+            t_edge = np.log1p(np.maximum(t_edge_a, t_edge_g * 0.7)).astype(np.float32)
+
+            res = cv2.matchTemplate(f_edge, t_edge, cv2.TM_CCOEFF_NORMED)
+            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            for _ in range(8):
+                _, mx, _, loc = cv2.minMaxLoc(res)
+                if mx <= b_score or mx < 0.34:
+                    break
+                x, y = loc
+                pe = f_edge[y:y + th + 2 * pad, x:x + tw + 2 * pad]
+                if float(np.std(pe)) < 0.42 or float(np.mean(pe)) < 0.30:
+                    y0, y1 = max(0, y - th // 2), min(res.shape[0], y + th // 2 + 1)
+                    x0, x1 = max(0, x - tw // 2), min(res.shape[1], x + tw // 2 + 1)
+                    res[y0:y1, x0:x1] = -1.0
+                    continue
+                patch_rgb = cv2.cvtColor(frame_bgr[y:y + th + 2 * pad, x:x + tw + 2 * pad], cv2.COLOR_BGR2RGB).astype(np.float32)
+                m_in = sa > max(16, int(sa_max * 0.4))
+                m_out = sa < 10
+                tcos = 1.0
+                if tint_norm > 12.0 and np.count_nonzero(m_in) > 20 and np.count_nonzero(m_out) > 20:
+                    delta = patch_rgb[m_in].mean(axis=0) - patch_rgb[m_out].mean(axis=0)
+                    delta_c = delta - delta.mean()
+                    dn = float(np.linalg.norm(delta_c))
+                    tcos = float(np.dot(delta_c, stk_tint) / (dn * tint_norm)) if dn > 1.5 else 0.0
+                if tint_norm <= 12.0 or tcos >= 0.45 or mx >= 0.62:
+                    b_score, b_tcos = float(mx), float(tcos)
+                    if b_score >= 0.65:
+                        return b_score, b_tcos
+                    break
+                y0, y1 = max(0, y - th // 2), min(res.shape[0], y + th // 2 + 1)
+                x0, x1 = max(0, x - tw // 2), min(res.shape[1], x + tw // 2 + 1)
+                res[y0:y1, x0:x1] = -1.0
+        return b_score, b_tcos
+
+    fracs = [0.07, 0.085, 0.10, 0.115, 0.13, 0.145, 0.16, 0.175, 0.19, 0.205, 0.22, 0.24, 0.27, 0.30, 0.34, 0.38, 0.42]
+    best_score, best_tcos = _scan(sticker_rgba, fracs)
+    # Also check slight WhatsApp manual tilt (-8 deg / +8 deg) only if upright didn't match yet
+    if best_score < 0.46:
+        for deg in (-8, 8):
+            rot = sticker_rgba.rotate(deg, expand=True, resample=Image.BICUBIC)
+            rb = rot.getbbox()
+            if rb:
+                rot = rot.crop(rb)
+            sc, tc = _scan(rot, [0.09, 0.12, 0.15, 0.18, 0.22, 0.27, 0.34])
+            if sc > best_score:
+                best_score, best_tcos = sc, tc
+                if best_score >= 0.55:
+                    break
+    matched = (best_score >= 0.46 and (tint_norm <= 12.0 or best_tcos >= 0.50)) or (best_score >= 0.62)
+    return matched, round(best_score, 3)
 
 def make_jpeg_b64(img_rgb: Image.Image, max_side: int = 448, quality: int = 74) -> str:
     im = img_rgb.copy()
